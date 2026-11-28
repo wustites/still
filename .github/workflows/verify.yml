@@ -3,6 +3,7 @@ name: verify
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
 
@@ -112,3 +113,82 @@ jobs:
           name: still-windows-x64-release
           path: build/windows/x64/runner/Release/
           if-no-files-found: error
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          $versionLine = Select-String -Path pubspec.yaml -Pattern '^version:\s*(\d+\.\d+\.\d+)\+\d+\s*$'
+          if (!$versionLine) { throw 'Expected a release version in pubspec.yaml.' }
+          $version = $versionLine.Matches[0].Groups[1].Value
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -cne "v$version") {
+            throw "Release tag must match pubspec.yaml (v$version)."
+          }
+          $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'
+          if (!(Test-Path -LiteralPath $iscc)) {
+            choco install innosetup --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { throw 'Could not install Inno Setup.' }
+          }
+          $runner = (Resolve-Path 'build/windows/x64/runner/Release').Path
+          $output = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'still-installer') -Force
+          & $iscc "/DStillVersion=$version" "/DRunnerDirectory=$runner" "/DInstallerOutput=$($output.FullName)" tool/still.iss
+          if ($LASTEXITCODE -ne 0) { throw 'Could not compile the installer.' }
+          $installer = Get-Item -LiteralPath (Join-Path $output.FullName "Still-$version-windows-x64-setup.exe")
+          $hash = (Get-FileHash -LiteralPath $installer.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $($installer.Name)" | Set-Content -LiteralPath "$($installer.FullName).sha256" -Encoding ascii
+          "STILL_INSTALLER=$($installer.FullName)" >> $env:GITHUB_ENV
+
+      - name: Verify install, startup and uninstall
+        shell: pwsh
+        run: |
+          $install = Join-Path $env:LOCALAPPDATA 'Programs/Still'
+          $setup = Start-Process -FilePath $env:STILL_INSTALLER -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -WindowStyle Hidden -Wait -PassThru
+          if ($setup.ExitCode -ne 0) { throw "Installer exited with $($setup.ExitCode)." }
+          $app = Start-Process -FilePath (Join-Path $install 'still.exe') -WorkingDirectory $install -WindowStyle Hidden -PassThru
+          try {
+            $ready = $false
+            for ($attempt = 0; $attempt -lt 20; $attempt++) {
+              Start-Sleep -Milliseconds 500
+              $app.Refresh()
+              if ($app.HasExited) { throw "Still exited with $($app.ExitCode)." }
+              $modules = @($app.Modules.ModuleName)
+              if ($modules -contains 'flutter_windows.dll' -and $modules -contains 'libmpv-2.dll' -and $modules -contains 'sqlite3.dll') {
+                $ready = $true
+                break
+              }
+            }
+            if (!$ready) { throw 'Still did not load the expected runtime libraries.' }
+          } finally {
+            if (!$app.HasExited -and (!$app.CloseMainWindow() -or !$app.WaitForExit(3000))) {
+              Stop-Process -InputObject $app
+              $app.WaitForExit()
+            }
+          }
+          $uninstall = Get-ChildItem -LiteralPath $install -Filter 'unins*.exe' -File | Select-Object -First 1
+          if (!$uninstall) { throw 'Uninstaller not found.' }
+          $result = Start-Process -FilePath $uninstall.FullName -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -WindowStyle Hidden -Wait -PassThru
+          if ($result.ExitCode -ne 0 -or (Test-Path (Join-Path $install 'still.exe'))) { throw 'Uninstall failed.' }
+
+      - name: Upload installer and checksum
+        uses: actions/upload-artifact@v4
+        with:
+          name: still-windows-x64-installer
+          path: ${{ runner.temp }}/still-installer/
+          if-no-files-found: error
+
+  release:
+    name: create release draft
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [analyze, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: still-windows-x64-installer
+          path: installer
+      - name: Attach installer to draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release create "$GITHUB_REF_NAME" installer/* --verify-tag --draft --generate-notes
